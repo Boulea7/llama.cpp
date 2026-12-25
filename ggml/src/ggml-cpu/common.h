@@ -8,6 +8,7 @@
 
 #define GGML_FA_TILE_Q  64
 #define GGML_FA_TILE_KV 64
+#define GGML_FA_KV_CHUNK 256
 
 #ifdef __cplusplus
 

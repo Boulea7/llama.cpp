@@ -1,4 +1,5 @@
 #include "common.h"
+#include "ggml-cpp.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -1256,6 +1257,74 @@ bool run_fa_vec_slice(ggml_backend_t backend, ggml_backend_t backend_cpu, const 
     if (n_run > 0) { printf("  fa_vec (Q,NE) slice: %d cases run, %d failed\n", n_run, n_fail); }
 
     return n_fail == 0;
+}
+
+bool run_fa_thread_determinism(ggml_backend_t backend, const char * op_names_filter, const char * test_file_path) {
+    if (test_file_path != nullptr || !op_names_filter_selects(op_names_filter, "FLASH_ATTN_EXT") ||
+        strcmp(ggml_backend_name(backend), "CPU") != 0) {
+        return true;
+    }
+
+    using set_n_threads_t = void (*)(ggml_backend_t, int);
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto set_n_threads = (set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+    if (set_n_threads == nullptr) {
+        return true;
+    }
+
+    ggml_init_params params = {
+        /* .mem_size   = */ ggml_tensor_overhead()*8 + ggml_graph_overhead(),
+        /* .mem_base   = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    GGML_ASSERT(ctx);
+
+    const int64_t head_size = 128;
+    const int64_t n_heads = 4;
+    const int64_t n_kv = 1024;
+    ggml_tensor * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, head_size, 1, n_heads);
+    ggml_tensor * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, head_size, n_kv, n_heads);
+    ggml_tensor * v = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F16, head_size, n_kv, n_heads);
+    ggml_tensor * out = ggml_flash_attn_ext(ctx.get(), q, k, v, nullptr, 1.0f/sqrtf(head_size), 0.0f, 0.0f);
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buffer) {
+        return false;
+    }
+
+    std::vector<float> q_data(head_size*n_heads);
+    std::vector<ggml_fp16_t> k_data(head_size*n_kv*n_heads);
+    std::vector<ggml_fp16_t> v_data(head_size*n_kv*n_heads);
+    for (size_t i = 0; i < q_data.size(); ++i) {
+        q_data[i] = sinf(i*0.013f)*0.8f + cosf(i*0.031f)*0.2f;
+    }
+    for (size_t i = 0; i < k_data.size(); ++i) {
+        k_data[i] = ggml_fp32_to_fp16(sinf(i*0.007f)*0.9f + cosf(i*0.017f)*0.1f);
+        v_data[i] = ggml_fp32_to_fp16(cosf(i*0.005f)*0.7f + sinf(i*0.023f)*0.3f);
+    }
+    ggml_backend_tensor_set(q, q_data.data(), 0, q_data.size()*sizeof(float));
+    ggml_backend_tensor_set(k, k_data.data(), 0, k_data.size()*sizeof(ggml_fp16_t));
+    ggml_backend_tensor_set(v, v_data.data(), 0, v_data.size()*sizeof(ggml_fp16_t));
+
+    std::vector<float> first(ggml_nelements(out));
+    std::vector<float> second(ggml_nelements(out));
+    for (int n_threads : { 4, 8 }) {
+        set_n_threads(backend, n_threads);
+        if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+            return false;
+        }
+        ggml_backend_tensor_get(out, n_threads == 4 ? first.data() : second.data(), 0, ggml_nbytes(out));
+    }
+
+    if (memcmp(first.data(), second.data(), ggml_nbytes(out)) != 0) {
+        printf("[FLASH_ATTN_EXT] output differs between 4 and 8 CPU threads ");
+        return false;
+    }
+
+    return true;
 }
 
 #ifdef _MSC_VER

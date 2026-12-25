@@ -3195,9 +3195,17 @@ struct ggml_cplan ggml_graph_plan(
                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + k_tmp + padding
                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK + DK)*n_tasks;
 
-                        // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+                        // Decode path: fixed KV chunks are shared by the workers.
                         // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
                         size_t n_chunks = n_tasks;
+                        const bool use_split_kv =
+                            node->src[0]->ne[1] == 1 && node->src[0]->ne[3] == 1 &&
+                            (node->src[1]->type == GGML_TYPE_F16 || node->src[1]->type == GGML_TYPE_F32) &&
+                            node->src[1]->type == node->src[2]->type &&
+                            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 512;
+                        if (use_split_kv) {
+                            n_chunks = MAX(n_chunks, (size_t) (1 + (node->src[1]->ne[1] - 1) / GGML_FA_KV_CHUNK));
+                        }
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
                         cur += MAX(prefill, decode);
